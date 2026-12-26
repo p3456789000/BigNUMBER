@@ -1,4 +1,4 @@
-﻿#ifndef BIGFLOATMATH_HPP_INCLUDED
+#ifndef BIGFLOATMATH_HPP_INCLUDED
 #define BIGFLOATMATH_HPP_INCLUDED
 
 #include "bigfloat.hpp"
@@ -285,7 +285,7 @@ inline BigFLOAT pow(const BigFLOAT& base, const BigINT& exponent) {
     return detail::integerPower(base, exponent);
 }
 
-inline BigFLOAT exp2(const BigINT& exponent, std::size_t precision = DEFAULT_PRECISION) {
+inline BigFLOAT exp2(const BigINT& exponent, std::size_t precision = default_precision()) {
     return bigfloat::pow(BigFLOAT(2, precision), exponent);
 }
 
