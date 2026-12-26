@@ -4,6 +4,8 @@ BigNUMBER 数值运算库
 BigNUMBER 是一个基于 C++20 和 AVX2 的头文件库。BigINT 提供精确整数运算；
 BigFLOAT 以 BigINT 为底层，按指定的有效位数进行十进制运算。
 
+###### 此库需要使用AVX2，请确保设备支持AVX2!!!
+
 一 目录与编译
 -------------
 
@@ -118,52 +120,3 @@ ilog10、fmod、remainder、floor、ceil、trunc、round 和符号辅助函数�
   remainder 使用最近整数商且中点取偶。
 - 除数为零、负数开平方、零的负次幂等无效运算抛出 std::domain_error。
 - 不使用 float 或 double 存储或计算，十进制输入请使用字符串。
-
-四 示例验证
---------------------
-
-在项目根目录运行以下命令，检查 2 的 100 次幂、1/3 和根号 2 的结果：
-
-    cmake -S . -B build
-    cmake --build build --config Release
-    ctest --test-dir build -C Release --output-on-failure
-
-以下为原项目的额外验证和基准说明，本发行包不含这些脚本及工具目录。
-如已另行取得脚本，需要本机 Python 3.8 或更新版本，以及带
-x64 C++ 工具的 Visual Studio；两个脚本会自动查找编译器。
-
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1 -FullPower
-
-verify.ps1 只验证正确性，不计时。默认用 Python int 验证 BigINT，用
-Python Fraction 和整数运算验证 BigFLOAT，并将可精确表示的同一批
-整数算例交给三方对拍。需要时可用 -Suite BigINT 或 -Suite BigFLOAT
-选择单套，或用 -Seed 和 -RandomCases 控制随机覆盖。-FullPower 额外
-逐位比较 BigINT 与 Python 的 3^10000000。
-
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\benchmark.ps1
-
-benchmark.ps1 使用 benchmark_tools 目录中的驱动。默认测试 64 位十进制
-整数（另选重要运算使用 50,000 位）、3^4096 等整数幂和 100 有效位的
-小数运算。可用 -SmallDigits、-LargeDigits、-Precision、-PowerExponent
-和 -Rounds 调整；-LargeDigits 0 跳过大整数组。
-
-- 同值整数运算与 Python int 对照，除法用恰好整除的输入，开方用完全
-  平方数或完全立方数。小数行按同样有效位数和中点取偶规则与
-  Python Decimal 对照，不把 BigINT 的截断商和 BigFLOAT 的小数商
-  放在同一行比较。
-- 每轮轮换顺序并核对四组输入的结果，报告多轮中位数。计时不含编译、
-  通用输入构造、跨进程传输和校验输出；解析、格式化与内存流另有计时行。
-  C++ 的复合赋值和自增自减计入每次测量所需的输入副本；Python 用
-  不可变数值的对应表达式。很短的操作包含调用和循环开销。
-- 控制台为微秒/次，benchmark_results.csv 为纳秒/次。可用 -OutputCsv
-  另存。空列表示该类型没有对应运算或结果语义不同，不代表零耗时。
-
-另有指数优化对照脚本（旧 int64 版、未优化宽指数版、现版）：
-
-    python.exe -B .\bigint_optimization_checks\compare_exponent_optimization.py
-
-该对照运行时共用同一份 BigINT，结果写到 benchmark_exponent_results.csv，
-不覆盖常规三语言基准。
-
-项目采用 MIT License。详见 LICENSE.txt。
