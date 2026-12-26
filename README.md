@@ -1,6 +1,3 @@
-# BigNUMBER
-AI-assisted arbitrary precision C++ library (BigINT + BigFLOAT) with AVX2/NTT
-
 BigNUMBER 数值运算库
 ====================
 
