@@ -2337,6 +2337,7 @@ inline BigINT powmod(const BigINT& base, const BigINT& exponent, const BigINT& m
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <ios>
 #include <istream>
 #include <limits>
 #include <ostream>
@@ -2354,11 +2355,27 @@ inline constexpr std::size_t DEFAULT_PRECISION = 100;
 namespace detail {
 
 using bigint::detail::DecimalAccess;
+inline constinit thread_local std::size_t defaultPrecision = DEFAULT_PRECISION;
 
 inline void checkPrecision(std::size_t precision) {
     if (precision == 0)
         throw std::invalid_argument("BigFLOAT precision must be positive");
 }
+
+inline int streamPrecisionIndex() {
+    static const int index = std::ios_base::xalloc();
+    return index;
+}
+
+struct StreamPrecision {
+    int digits;
+
+    friend std::ostream& operator<<(std::ostream& stream, StreamPrecision setting) {
+        stream.iword(streamPrecisionIndex()) = 1;
+        stream.precision(setting.digits);
+        return stream;
+    }
+};
 
 // 仅在确实需要移动系数数块时才把位数转换为本机大小
 inline std::size_t shiftCount(const BigINT& amount) {
@@ -2591,19 +2608,49 @@ struct FloatAccess;
 
 } // 命名空间 detail
 
+inline std::size_t default_precision() noexcept {
+    return detail::defaultPrecision;
+}
+
+template<class Integer>
+    requires (std::is_integral_v<Integer> && !std::is_same_v<Integer, bool>)
+inline void set_default_precision(Integer digits) {
+    if (digits <= 0)
+        throw std::invalid_argument("BigFLOAT precision must be positive");
+    if constexpr (sizeof(Integer) > sizeof(std::size_t)) {
+        if (static_cast<std::make_unsigned_t<Integer>>(digits) > (std::numeric_limits<std::size_t>::max)())
+            throw std::length_error("BigFLOAT precision exceeds addressable size");
+    }
+    detail::defaultPrecision = static_cast<std::size_t>(digits);
+}
+
+// 显式启用当前流的显示精度 不改变 BigFLOAT 的计算精度
+inline detail::StreamPrecision setprecision(int digits) {
+    if (digits < 0)
+        throw std::invalid_argument("BigFLOAT display precision must not be negative");
+    return {digits};
+}
+
+inline std::ios_base& fullprecision(std::ios_base& stream) {
+    stream.iword(detail::streamPrecisionIndex()) = -1;
+    return stream;
+}
+
 // 数值为 coefficient × 10^exponent 系数和指数都用 BigINT 存储
 // 非零系数不含末尾零 精度为正数 表示十进制有效位数
 class BigFLOAT {
     BigINT coefficient_;
     BigINT exponent_;
-    std::size_t precision_ = DEFAULT_PRECISION;
+    std::size_t precision_;
 
     friend struct detail::FloatAccess;
 
+    struct PrecisionTag {};
+    BigFLOAT(PrecisionTag, std::size_t precision) noexcept : precision_(precision) {}
+
     static BigFLOAT finishDigits(std::string digits, detail::DecimalScale exponent, std::size_t precision,
         bool negative) {
-        BigFLOAT result;
-        result.precision_ = precision;
+        BigFLOAT result(PrecisionTag{}, precision);
         detail::roundDigits(digits, exponent, precision);
         if (digits.empty())
             return result;
@@ -2617,8 +2664,7 @@ class BigFLOAT {
     static BigFLOAT finish(BigINT coefficient, detail::DecimalScale exponent, std::size_t precision,
         int tieDirection = 0) {
         detail::checkPrecision(precision);
-        BigFLOAT result;
-        result.precision_ = precision;
+        BigFLOAT result(PrecisionTag{}, precision);
         if (coefficient.isZero())
             return result;
         exponent.offset(detail::DecimalAccess::roundAndNormalize(coefficient, precision, tieDirection));
@@ -2825,8 +2871,82 @@ class BigFLOAT {
         return finish(std::move(remainder), exponent, precision);
     }
 
+    std::string formatDecimal(std::ios_base::fmtflags flags, std::size_t places) const {
+        using std::ios_base;
+        const auto mode = flags & ios_base::floatfield;
+        const bool fixed = mode == ios_base::fixed;
+        const bool scientific = mode == ios_base::scientific;
+        const bool showpoint = (flags & ios_base::showpoint) != 0;
+        const bool negative = isNegative();
+        std::string digits = coefficient_.toString();
+        if (negative)
+            digits.erase(0, 1);
+        detail::DecimalScale scale(exponent_);
+        const std::size_t significant = scientific ? places + 1 : (std::max)(places, std::size_t{1});
+        if (fixed) {
+            // 按小数位舍入 若保留位数恰为零 则中点舍入到偶数零
+            auto retained = scale;
+            retained.offset(digits.size());
+            retained.offset(places);
+            const BigINT count = std::move(retained).take();
+            std::size_t kept;
+            if (detail::DecimalAccess::isNegative(count) || count.isZero()) {
+                const bool up = count.isZero()
+                    && (digits.front() > '5' || (digits.front() == '5' && digits.size() > 1));
+                digits = up ? "1" : "0";
+                scale = detail::DecimalScale{};
+                if (up)
+                    scale.offset(places, true);
+            } else if (detail::DecimalAccess::tryNative(count, kept) && kept < digits.size()) {
+                detail::roundDigits(digits, scale, kept);
+            }
+        } else if (digits.size() > significant) {
+            detail::roundDigits(digits, scale, significant);
+        }
+
+        scale.offset(digits.size() - 1);
+        const BigINT adjusted = std::move(scale).take();
+        if (!fixed && (scientific || showpoint))
+            digits.resize(significant, '0');
+
+        if (scientific || (!fixed && (adjusted < -4 || adjusted >= significant))) {
+            if (digits.size() > 1 || showpoint)
+                digits.insert(1, 1, '.');
+            digits += (flags & ios_base::uppercase) != 0 ? 'E' : 'e';
+            const std::string exponentText = adjusted.toString();
+            const bool minus = exponentText.front() == '-';
+            digits += minus ? '-' : '+';
+            if (exponentText.size() - minus == 1)
+                digits += '0';
+            digits.append(exponentText, static_cast<std::size_t>(minus), std::string::npos);
+        } else {
+            std::size_t fractional = 0;
+            if (detail::DecimalAccess::isNegative(adjusted)) {
+                const auto zeros = detail::shiftCount(-adjusted - 1);
+                digits.insert(0, zeros, '0');
+                fractional = digits.size();
+                digits.insert(0, "0.");
+            } else {
+                const auto whole = detail::shiftCount(adjusted + 1);
+                if (whole < digits.size()) {
+                    fractional = digits.size() - whole;
+                    digits.insert(whole, 1, '.');
+                } else {
+                    digits.resize(whole, '0');
+                    if (showpoint || (fixed && places != 0))
+                        digits += '.';
+                }
+            }
+            if (fixed && places > fractional)
+                digits.append(places - fractional, '0');
+        }
+        if (negative || (flags & ios_base::showpos) != 0)
+            digits.insert(0, 1, negative ? '-' : '+');
+        return digits;
+    }
+
 public:
-    BigFLOAT() = default;
+    BigFLOAT() noexcept : BigFLOAT(PrecisionTag{}, default_precision()) {}
     BigFLOAT(const BigFLOAT&) = default;
     BigFLOAT& operator=(const BigFLOAT& other) {
         if (this != &other)
@@ -2847,7 +2967,7 @@ public:
         return *this;
     }
 
-    explicit BigFLOAT(std::string_view text) : BigFLOAT(parse(text, DEFAULT_PRECISION, true)) {}
+    explicit BigFLOAT(std::string_view text) : BigFLOAT(parse(text, default_precision(), true)) {}
     BigFLOAT(std::string_view text, std::size_t precision) : BigFLOAT(parse(text, precision, false)) {}
 
     template<class Integer> requires std::is_integral_v<Integer>
@@ -2857,18 +2977,18 @@ public:
     BigFLOAT(Integer value, std::size_t precision) : BigFLOAT(BigINT(value), precision) {}
 
     BigFLOAT(const BigINT& value)
-        : BigFLOAT(finish(value, 0, (std::max)(DEFAULT_PRECISION, value.digitCount()))) {}
+        : BigFLOAT(finish(value, 0, (std::max)(default_precision(), value.digitCount()))) {}
 
     BigFLOAT(const BigINT& value, std::size_t precision) : BigFLOAT(finish(value, 0, precision)) {}
 
     static BigFLOAT fromParts(const BigINT& coefficient, const BigINT& exponent,
-        std::size_t precision = DEFAULT_PRECISION) {
+        std::size_t precision = default_precision()) {
         return finish(coefficient, exponent, precision);
     }
 
     template<class Integer> requires (std::is_integral_v<Integer> && sizeof(Integer) <= sizeof(std::uint64_t))
     static BigFLOAT fromParts(const BigINT& coefficient, Integer exponent,
-        std::size_t precision = DEFAULT_PRECISION) {
+        std::size_t precision = default_precision()) {
         if constexpr (std::is_unsigned_v<Integer> && sizeof(Integer) == sizeof(std::uint64_t)) {
             if (exponent > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()))
                 return finish(coefficient, BigINT(exponent), precision);
@@ -3016,6 +3136,13 @@ public:
     }
 
     friend std::ostream& operator<<(std::ostream& stream, const BigFLOAT& value) {
+        const auto flags = stream.flags();
+        const auto mode = flags & std::ios_base::floatfield;
+        const auto active = stream.iword(detail::streamPrecisionIndex());
+        if (active >= 0 && (active != 0 || mode == std::ios_base::fixed || mode == std::ios_base::scientific)) {
+            const auto places = stream.precision();
+            return stream << value.formatDecimal(flags, places < 0 ? 6 : static_cast<std::size_t>(places));
+        }
         return stream << value.toString();
     }
     friend std::istream& operator>>(std::istream& stream, BigFLOAT& value) {
@@ -3362,7 +3489,7 @@ inline BigFLOAT pow(const BigFLOAT& base, const BigINT& exponent) {
     return detail::integerPower(base, exponent);
 }
 
-inline BigFLOAT exp2(const BigINT& exponent, std::size_t precision = DEFAULT_PRECISION) {
+inline BigFLOAT exp2(const BigINT& exponent, std::size_t precision = default_precision()) {
     return bigfloat::pow(BigFLOAT(2, precision), exponent);
 }
 
