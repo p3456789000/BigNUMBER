@@ -53,6 +53,19 @@ target_link_libraries(my_app PRIVATE BigNUMBER::BigNUMBER)
 cmake -P cmake/SingleHeader.cmake
 ```
 
+## 内存上限
+
+库默认把可追踪的内部内存上限设为 **2048 MiB（2 GiB）**。BigINT 和 BigFLOAT 共用同一个上限，主要覆盖 BigINT 数块、NTT 工作区和计划缓存；它限制的是库内部后续分配的总量，不会修改调用方已经拥有的输入缓冲区。建议在开始大规模计算前设置：
+
+```cpp
+bigint::set_max_memory(2048);       // 单位是 MiB，默认值也是 2048
+// BigFLOAT 也可以调用 bigfloat::set_max_memory(2048)
+std::size_t mib = bigint::max_memory();
+std::size_t bytes = bigint::max_memory_bytes();
+```
+
+当下一次内部分配会使追踪用量超过上限时，库抛出 `bigint::out_of_memory`，它继承自 `std::bad_alloc`。上限按 MiB 指定且必须大于零；降低上限只影响后续分配，已经存在的对象不会被强制释放。操作系统本身拒绝分配时仍可能抛出标准的 `std::bad_alloc`。
+
 字面量后缀须带下划线。使用时导入对应的 `literals` 命名空间：
 
 ```cpp
@@ -96,7 +109,7 @@ int main() {
 - 二元算术取两个操作数的较高精度。混合运算中的隐式整数也有默认精度；若必须指定商的精度，用 `divide(divisor, p)`。流输入使用接收对象当前的精度。
 - 系数和十进制指数都用 BigINT 存储。例如 `1.25` 表示为系数 `125`、指数 `-2`；零统一表示为系数 `0`、指数 `0`。指数不再受 `int64_t` 范围限制，如 `BigFLOAT("1e-123456789012345678901234567890")`。
 - `exponent()` 返回 `const bigint::BigINT&`，可用 `auto` 读取。`fromParts(coefficient, exponent, p)` 接受 BigINT 指数，仍可传入普通整数。规范化会把系数的末尾零计入指数。常见指数的中间运算优先使用经过溢出检查的本机整数，超出范围就用 BigINT 精确计算；两条路径的精度和舍入规则相同。
-- 有效位数由 `std::size_t` 指定，实际可计算的位数受内存和时间限制。大指数以科学计数法输出，不展开成零串。`truncToInteger()` 要生成一个完整 BigINT 时仍受可寻址大小和内存限制；超出可寻址大小抛出 `std::length_error`，内存不足则可能抛出 `std::bad_alloc`。
+- 有效位数由 `std::size_t` 指定，实际可计算的位数受内存和时间限制。大指数以科学计数法输出，不展开成零串。`truncToInteger()` 要生成一个完整 BigINT 时仍受可寻址大小和内存限制；超出可寻址大小抛出 `std::length_error`，超过库的内存上限抛出 `bigint::out_of_memory`，操作系统拒绝分配时抛出 `std::bad_alloc`。
 
 ## 数学运算
 
