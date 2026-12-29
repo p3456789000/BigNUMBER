@@ -29,6 +29,7 @@ SOFTWARE.
 #define BIGINT_HPP_INCLUDED
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <compare>
 #include <cstddef>
@@ -54,35 +55,120 @@ SOFTWARE.
 #endif
 
 namespace bigint {
+
+class out_of_memory : public std::bad_alloc {
+public:
+    const char* what() const noexcept override {
+        return "BigNUMBER maximum memory limit exceeded";
+    }
+};
+
+inline constexpr std::size_t default_max_memory = 2048;
+
 namespace detail {
+
+inline constexpr std::size_t memory_unit = std::size_t{1} << 20;
+inline constexpr std::size_t ntt_buffer_alignment = 64;
+inline constinit std::atomic<std::size_t> memory_limit_bytes{
+    default_max_memory * memory_unit};
+inline constinit std::atomic<std::size_t> memory_used_bytes{0};
+
+inline void reserve_memory(std::size_t bytes) {
+    if (bytes == 0)
+        return;
+    auto current = memory_used_bytes.load(std::memory_order_relaxed);
+    while (true) {
+        const auto limit = memory_limit_bytes.load(std::memory_order_acquire);
+        if (current > limit || bytes > limit - current)
+            throw out_of_memory{};
+        if (memory_used_bytes.compare_exchange_weak(current, current + bytes,
+            std::memory_order_acq_rel, std::memory_order_relaxed))
+            return;
+    }
+}
+
+inline void release_memory(std::size_t bytes) noexcept {
+    if (bytes != 0)
+        memory_used_bytes.fetch_sub(bytes, std::memory_order_release);
+}
+
+class memory_reservation {
+    std::size_t bytes_;
+
+public:
+    explicit memory_reservation(std::size_t bytes) : bytes_(bytes) {
+        reserve_memory(bytes_);
+    }
+    memory_reservation(const memory_reservation&) = delete;
+    memory_reservation& operator=(const memory_reservation&) = delete;
+    ~memory_reservation() { release_memory(bytes_); }
+};
+
+inline void set_max_memory(std::size_t max_memory) {
+    if (max_memory == 0 || max_memory > (std::numeric_limits<std::size_t>::max)() / memory_unit)
+        throw std::invalid_argument("BigNUMBER max_memory must be a positive MiB value");
+    memory_limit_bytes.store(max_memory * memory_unit, std::memory_order_release);
+}
+
+inline std::size_t max_memory() noexcept {
+    return memory_limit_bytes.load(std::memory_order_acquire) / memory_unit;
+}
+
+inline std::size_t max_memory_bytes() noexcept {
+    return memory_limit_bytes.load(std::memory_order_acquire);
+}
+
+template<class t, bool aligned = false>
+struct memory_allocator {
+    using value_type = t;
+    template<class u>
+    struct rebind {
+        using other = memory_allocator<u, aligned>;
+    };
+    using is_always_equal = std::true_type;
+
+    memory_allocator() noexcept = default;
+    template<class u>
+    memory_allocator(const memory_allocator<u, aligned>&) noexcept {}
+
+    [[nodiscard]] t* allocate(std::size_t count) {
+        if (count > (std::numeric_limits<std::size_t>::max)() / sizeof(t))
+            throw std::bad_array_new_length();
+        const auto bytes = count * sizeof(t);
+        reserve_memory(bytes);
+        try {
+            if constexpr (aligned)
+                return static_cast<t*>(::operator new(bytes, std::align_val_t{ntt_buffer_alignment}));
+            else
+                return static_cast<t*>(::operator new(bytes));
+        } catch (...) {
+            release_memory(bytes);
+            throw;
+        }
+    }
+
+    void deallocate(t* data, std::size_t count) noexcept {
+        if (data == nullptr)
+            return;
+        const auto bytes = count * sizeof(t);
+        if constexpr (aligned)
+            ::operator delete(data, std::align_val_t{ntt_buffer_alignment});
+        else
+            ::operator delete(data);
+        release_memory(bytes);
+    }
+
+    template<class u>
+    bool operator==(const memory_allocator<u, aligned>&) const noexcept { return true; }
+};
 
 // 两种分配方式只改变 NTT 工作区和旋转因子表的起始地址
 static_assert(BIGINT_NTT_PREALIGN == 0 || BIGINT_NTT_PREALIGN == 1);
-inline constexpr std::size_t NTT_BUFFER_ALIGNMENT = 64;
-
-template<class T>
-struct NttAllocator {
-    using value_type = T;
-    NttAllocator() noexcept = default;
-    template<class U> NttAllocator(const NttAllocator<U>&) noexcept {}
-
-    [[nodiscard]] T* allocate(std::size_t count) {
-        static_assert(alignof(T) <= NTT_BUFFER_ALIGNMENT);
-        if (count > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
-            throw std::bad_array_new_length();
-        return static_cast<T*>(::operator new(count * sizeof(T), std::align_val_t{NTT_BUFFER_ALIGNMENT}));
-    }
-
-    void deallocate(T* data, std::size_t) noexcept {
-        ::operator delete(data, std::align_val_t{NTT_BUFFER_ALIGNMENT});
-    }
-
-    template<class U>
-    bool operator==(const NttAllocator<U>&) const noexcept { return true; }
-};
-
-using NttBuffer = std::vector<std::uint32_t, std::conditional_t<BIGINT_NTT_PREALIGN != 0,
-    NttAllocator<std::uint32_t>, std::allocator<std::uint32_t>>>;
+using limb_allocator = memory_allocator<std::uint32_t, false>;
+using aligned_limb_allocator = memory_allocator<std::uint32_t, true>;
+using LimbBuffer = std::vector<std::uint32_t, limb_allocator>;
+using NttBuffer = std::conditional_t<BIGINT_NTT_PREALIGN != 0,
+    std::vector<std::uint32_t, aligned_limb_allocator>, LimbBuffer>;
 
 // 每块存 5 位十进制数；双模数 NTT 使用共同支持的长度上限 2^26
 inline constexpr std::uint64_t BASE = 100000;
@@ -547,8 +633,8 @@ void nttImpl(std::vector<std::uint32_t, Allocator>& a, const NttPlan<mod, primit
     }
 }
 
-template<std::uint32_t mod, std::uint32_t primitiveRoot>
-void ntt(std::vector<std::uint32_t>& a, bool invert) {
+template<std::uint32_t mod, std::uint32_t primitiveRoot, class Allocator>
+void ntt(std::vector<std::uint32_t, Allocator>& a, bool invert) {
     if (a.size() <= 1)
         return;
     const auto plan = getNttPlan<mod, primitiveRoot>(a.size());
@@ -559,8 +645,8 @@ void ntt(std::vector<std::uint32_t>& a, bool invert) {
     }
 }
 
-template<std::uint32_t mod, std::uint32_t primitiveRoot>
-NttBuffer forwardNttInput(const std::vector<std::uint32_t>& input,
+template<std::uint32_t mod, std::uint32_t primitiveRoot, class Allocator>
+NttBuffer forwardNttInput(const std::vector<std::uint32_t, Allocator>& input,
     std::size_t n, const NttPlan<mod, primitiveRoot>& plan) {
     NttBuffer values;
     values.reserve(n);
@@ -654,10 +740,10 @@ void finishMontgomeryInverse(NttBuffer& values) {
 }
 
 // 在一个素数下做卷积；同一对象平方时只需一次正变换
-template<std::uint32_t mod, std::uint32_t primitiveRoot>
+template<std::uint32_t mod, std::uint32_t primitiveRoot, class AllocatorA, class AllocatorB>
 NttBuffer convolutionMod(
-    const std::vector<std::uint32_t>& a,
-    const std::vector<std::uint32_t>& b,
+    const std::vector<std::uint32_t, AllocatorA>& a,
+    const std::vector<std::uint32_t, AllocatorB>& b,
     std::size_t nttSize,
     std::size_t resultSize,
     bool square) {
@@ -690,12 +776,25 @@ NttBuffer convolutionMod(
 
 } // namespace detail
 
+// 统一限制库内部数块和 NTT 工作区的新分配 单位是 MiB
+inline void set_max_memory(std::size_t max_memory = default_max_memory) {
+    detail::set_max_memory(max_memory);
+}
+
+inline std::size_t max_memory() noexcept {
+    return detail::max_memory();
+}
+
+inline std::size_t max_memory_bytes() noexcept {
+    return detail::max_memory_bytes();
+}
+
 // 带符号的任意精度整数 d 从低位到高位存绝对值 零用空块数组表示且无负号
 class BigINT {
     friend struct detail::DecimalAccess;
     friend struct detail::IntegerLiteral;
 
-    std::vector<std::uint32_t> d;
+    detail::LimbBuffer d;
     bool neg = false;
 
     void trim() {
@@ -960,6 +1059,8 @@ class BigINT {
             && (chunks >= 8 || (shorter >= full && shorter - full >= block / 2))) {
             try {
                 return multiplyKaratsuba(other, split);
+            } catch (const out_of_memory&) {
+                throw;
             } catch (const std::bad_alloc&) {
                 // 递归工作区不足时回退到峰值内存较低的逐块乘法
             }
@@ -1135,7 +1236,9 @@ public:
         const std::size_t count = digitCount();
         if (count > std::string().max_size() - (neg ? 1 : 0))
             throw std::length_error("BigINT string size overflow");
-        std::string text(count + (neg ? 1 : 0), '0');
+        const auto text_size = count + (neg ? 1 : 0);
+        detail::memory_reservation reservation(text_size);
+        std::string text(text_size, '0');
         std::size_t end = text.size();
         for (std::size_t i = 0; i + 1 < d.size(); ++i) {
             std::uint32_t block = d[i];
@@ -2350,7 +2453,20 @@ inline BigINT powmod(const BigINT& base, const BigINT& exponent, const BigINT& m
 namespace bigfloat {
 
 using bigint::BigINT;
+using bigint::out_of_memory;
 inline constexpr std::size_t DEFAULT_PRECISION = 100;
+
+inline void set_max_memory(std::size_t max_memory = bigint::default_max_memory) {
+    bigint::set_max_memory(max_memory);
+}
+
+inline std::size_t max_memory() noexcept {
+    return bigint::max_memory();
+}
+
+inline std::size_t max_memory_bytes() noexcept {
+    return bigint::max_memory_bytes();
+}
 
 namespace detail {
 
@@ -2686,6 +2802,7 @@ class BigFLOAT {
             : detail::DecimalScale::parse(text.substr(marker + 1));
         bool point = false;
         std::size_t fractionalDigits = 0;
+        bigint::detail::memory_reservation digit_reservation(mantissa.size());
         std::string digits;
         digits.reserve(mantissa.size());
         for (const char ch : mantissa) {
