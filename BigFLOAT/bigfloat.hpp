@@ -21,7 +21,20 @@
 namespace bigfloat {
 
 using bigint::BigINT;
+using bigint::out_of_memory;
 inline constexpr std::size_t DEFAULT_PRECISION = 100;
+
+inline void set_max_memory(std::size_t max_memory = bigint::default_max_memory) {
+    bigint::set_max_memory(max_memory);
+}
+
+inline std::size_t max_memory() noexcept {
+    return bigint::max_memory();
+}
+
+inline std::size_t max_memory_bytes() noexcept {
+    return bigint::max_memory_bytes();
+}
 
 namespace detail {
 
@@ -357,6 +370,7 @@ class BigFLOAT {
             : detail::DecimalScale::parse(text.substr(marker + 1));
         bool point = false;
         std::size_t fractionalDigits = 0;
+        bigint::detail::memory_reservation digit_reservation(mantissa.size());
         std::string digits;
         digits.reserve(mantissa.size());
         for (const char ch : mantissa) {
